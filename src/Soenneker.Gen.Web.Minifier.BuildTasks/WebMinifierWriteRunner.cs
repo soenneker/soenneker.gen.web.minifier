@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -113,22 +114,22 @@ public sealed class WebMinifierWriteRunner(
             int skipped = 0;
             var outputs = new List<string>();
             var visited = new HashSet<string>(_pathComparer);
+            var inputs = new List<string>();
             foreach (string folder in options.Folders)
             {
-                foreach (string input in await Scan(Path.GetFullPath(folder, projectDir), projectDir, options, visited,
-                             cancellationToken).NoSync())
+                inputs.Clear();
+                await Scan(Path.GetFullPath(folder, projectDir), projectDir, options, visited, inputs, cancellationToken).NoSync();
+                foreach (string input in inputs)
                 {
                     string extension = Path.GetExtension(input).ToLowerInvariant();
-                    if (!(extension == ".css" && options.CssEnabled || extension == ".js" && options.JsEnabled) ||
-                        Path.GetFileNameWithoutExtension(input).EndsWith(".min", StringComparison.OrdinalIgnoreCase))
-                        continue;
                     string output = Path.ChangeExtension(input, ".min" + extension);
-                    if (await fileUtil.Exists(output, cancellationToken).NoSync() &&
+                    bool outputExists = await fileUtil.Exists(output, cancellationToken).NoSync();
+                    if (outputExists &&
                         (File.GetAttributes(output) & FileAttributes.ReparsePoint) != 0)
                         throw new IOException($"Refusing to overwrite a linked output: {output}");
                     string source = await fileUtil.Read(input, log: false, cancellationToken: cancellationToken)
                                                   .NoSync();
-                    string? existing = await fileUtil.Exists(output, cancellationToken).NoSync()
+                    string? existing = outputExists
                         ? await fileUtil.Read(output, log: false, cancellationToken: cancellationToken).NoSync()
                         : null;
                     string inputHash = toolHash + Hash(source);
@@ -175,34 +176,50 @@ public sealed class WebMinifierWriteRunner(
         }
     }
 
-    private static string Hash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+    private static string Hash(string value)
+    {
+        int size = Encoding.UTF8.GetByteCount(value);
+        byte[]? rented = null;
+        Span<byte> utf8 = size <= 512 ? stackalloc byte[size] : (rented = ArrayPool<byte>.Shared.Rent(size)).AsSpan(0, size);
+        try
+        {
+            Encoding.UTF8.GetBytes(value, utf8);
+            Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+            SHA256.HashData(utf8, digest);
+            return Convert.ToHexString(digest);
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
 
-    private async ValueTask<List<string>> Scan(string folder, string projectDir, WebMinifierOptions options,
-        HashSet<string> visited, CancellationToken cancellationToken)
+    private async ValueTask Scan(string folder, string projectDir, WebMinifierOptions options,
+        HashSet<string> visited, List<string> inputs, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var files = new List<string>();
         if (!await directoryUtil.Exists(folder, cancellationToken).NoSync() ||
             !visited.Add(Path.TrimEndingDirectorySeparator(folder)) ||
             (File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0 || IsExcluded(folder, projectDir, options))
-            return files;
+            return;
 
-        List<string> candidates = await directoryUtil
-                                        .GetFilesByExtension(folder, string.Empty, recursive: false,
-                                            cancellationToken: cancellationToken).NoSync();
+        List<string> candidates = await directoryUtil.GetFilesByExtension(folder, string.Empty, recursive: false,
+            cancellationToken: cancellationToken).NoSync();
         foreach (string file in candidates.OrderBy(static path => path, _pathComparer))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0)
-                files.Add(file);
+            var extension = Path.GetExtension(file.AsSpan());
+            if (!((options.CssEnabled && extension.Equals(".css", StringComparison.OrdinalIgnoreCase)) ||
+                  (options.JsEnabled && extension.Equals(".js", StringComparison.OrdinalIgnoreCase)))) continue;
+            if (!Path.GetFileNameWithoutExtension(file.AsSpan()).EndsWith(".min", StringComparison.OrdinalIgnoreCase) &&
+                (File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0)
+                inputs.Add(file);
         }
 
-        if (!options.Recursive)
-            return files;
+        if (!options.Recursive) return;
         List<string> directories = await directoryUtil.GetAllDirectories(folder, cancellationToken).NoSync();
         foreach (string child in directories.OrderBy(static path => path, _pathComparer))
-            files.AddRange(await Scan(child, projectDir, options, visited, cancellationToken).NoSync());
-        return files;
+            await Scan(child, projectDir, options, visited, inputs, cancellationToken).NoSync();
     }
 
     private static bool IsExcluded(string folder, string projectDir, WebMinifierOptions options)
