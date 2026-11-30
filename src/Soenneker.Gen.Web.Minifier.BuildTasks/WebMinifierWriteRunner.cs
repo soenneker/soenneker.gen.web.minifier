@@ -27,6 +27,8 @@ public sealed class WebMinifierWriteRunner(
     IFileUtil fileUtil,
     IDirectoryUtil directoryUtil) : IWebMinifierWriteRunner
 {
+    private const int HashLength = SHA256.HashSizeInBytes * 2;
+
     private static readonly StringComparer _pathComparer =
         RuntimeUtil.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
@@ -92,12 +94,18 @@ public sealed class WebMinifierWriteRunner(
                 ? Path.GetFullPath(manifestPath, projectDir) + ".cache"
                 : Path.Combine(projectDir, "obj", "Soenneker.Gen.Web.Minifier.cache");
             var cache = new Dictionary<string, string>(_pathComparer);
+            bool cacheLoaded = false;
             try
             {
                 if (await fileUtil.Exists(cachePath, cancellationToken).NoSync())
-                    cache = new Dictionary<string, string>(
-                        JsonUtil.Deserialize<Dictionary<string, string>>(await fileUtil.Read(cachePath, log: false, cancellationToken: cancellationToken).NoSync())
-                        ?? new Dictionary<string, string>(), _pathComparer);
+                {
+                    var entries = JsonUtil.Deserialize<Dictionary<string, string>>(await fileUtil.Read(cachePath, log: false, cancellationToken: cancellationToken).NoSync());
+                    if (entries is not null)
+                    {
+                        cache = new Dictionary<string, string>(entries, _pathComparer);
+                        cacheLoaded = true;
+                    }
+                }
             }
             catch (JsonException) { /* An invalid cache is rebuilt. */ }
             catch (IOException) { /* An unavailable cache is rebuilt. */ }
@@ -132,8 +140,11 @@ public sealed class WebMinifierWriteRunner(
                     string? existing = outputExists
                         ? await fileUtil.Read(output, log: false, cancellationToken: cancellationToken).NoSync()
                         : null;
-                    string inputHash = toolHash + Hash(source);
-                    if (existing is not null && cache.TryGetValue(input, out string? cached) && cached == inputHash + Hash(existing))
+                    string sourceHash = Hash(source);
+                    if (existing is not null && cache.TryGetValue(input, out string? cached) && cached?.Length == 3 * HashLength &&
+                        cached.StartsWith(toolHash, StringComparison.Ordinal) &&
+                        cached.AsSpan(HashLength, HashLength).SequenceEqual(sourceHash) &&
+                        cached.AsSpan(2 * HashLength).SequenceEqual(Hash(existing)))
                     {
                         updatedCache[input] = cached;
                         outputs.Add(Path.GetRelativePath(projectDir, output));
@@ -146,7 +157,7 @@ public sealed class WebMinifierWriteRunner(
                     if (existing != minified)
                         await fileUtil.WriteAtomically(output, minified, log: false, cancellationToken: cancellationToken)
                                       .NoSync();
-                    updatedCache[input] = inputHash + Hash(minified);
+                    updatedCache[input] = toolHash + sourceHash + Hash(minified);
                     outputs.Add(Path.GetRelativePath(projectDir, output));
                 }
             }
@@ -154,17 +165,31 @@ public sealed class WebMinifierWriteRunner(
             if (arguments.TryGetValue("--outputs", out string? outputsPath))
             {
                 outputsPath = Path.GetFullPath(outputsPath, projectDir);
-                await directoryUtil.Create(Path.GetDirectoryName(outputsPath)!, log: false,
-                    cancellationToken: cancellationToken).NoSync();
                 string outputManifest = string.Join(Environment.NewLine, outputs) + (outputs.Count > 0 ? Environment.NewLine : string.Empty);
-                await fileUtil.WriteAtomically(outputsPath, outputManifest, log: false, cancellationToken: cancellationToken)
-                              .NoSync();
+                string? previousManifest = null;
+                if (await fileUtil.Exists(outputsPath, cancellationToken).NoSync())
+                {
+                    try
+                    {
+                        previousManifest = await fileUtil.Read(outputsPath, log: false, cancellationToken: cancellationToken).NoSync();
+                    }
+                    catch (IOException) { /* Replace an unreadable manifest. */ }
+                    catch (UnauthorizedAccessException) { /* Replacement can still succeed in a writable directory. */ }
+                }
+                if (previousManifest != outputManifest)
+                {
+                    await directoryUtil.Create(Path.GetDirectoryName(outputsPath)!, log: false, cancellationToken: cancellationToken).NoSync();
+                    await fileUtil.WriteAtomically(outputsPath, outputManifest, log: false, cancellationToken: cancellationToken).NoSync();
+                }
             }
 
-            await directoryUtil.Create(Path.GetDirectoryName(cachePath)!, log: false,
-                cancellationToken: cancellationToken).NoSync();
-            string cacheJson = JsonUtil.Serialize(updatedCache) ?? throw new InvalidOperationException("Failed to serialize the minifier cache.");
-            await fileUtil.WriteAtomically(cachePath, cacheJson, log: false, cancellationToken: cancellationToken).NoSync();
+            if (!cacheLoaded || skipped != outputs.Count || updatedCache.Count != cache.Count)
+            {
+                await directoryUtil.Create(Path.GetDirectoryName(cachePath)!, log: false,
+                    cancellationToken: cancellationToken).NoSync();
+                string cacheJson = JsonUtil.Serialize(updatedCache) ?? throw new InvalidOperationException("Failed to serialize the minifier cache.");
+                await fileUtil.WriteAtomically(cachePath, cacheJson, log: false, cancellationToken: cancellationToken).NoSync();
+            }
 
             Console.WriteLine($"WebMinifier: minified {outputs.Count - skipped} asset(s), skipped {skipped} unchanged asset(s).");
             return 0;
