@@ -18,8 +18,8 @@
         <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="11.0.0" />
         <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
         <PackageReference Include="Microsoft.Extensions.Configuration" Version="11.0.0" />
-        <PackageReference Include="Soenneker.Css.Minify" Version="11.0.239" />
-        <PackageReference Include="Soenneker.JavaScript.Minifier" Version="11.0.107" />
+        <PackageReference Include="Soenneker.Css.Minify" Version="11.0.240" />
+        <PackageReference Include="Soenneker.JavaScript.Minifier" Version="11.0.108" />
         <PackageReference Include="Soenneker.Extensions.Task" Version="11.0.146" />
         <PackageReference Include="Soenneker.Extensions.ValueTask" Version="11.0.139" />
         <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2825" />
