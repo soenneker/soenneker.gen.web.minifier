@@ -230,7 +230,8 @@ public sealed class WebMinifierWriteRunner(
 
         List<string> candidates = await directoryUtil.GetFilesByExtension(folder, string.Empty, recursive: false,
             cancellationToken: cancellationToken).NoSync();
-        foreach (string file in candidates.OrderBy(static path => path, _pathComparer))
+        candidates.Sort(_pathComparer);
+        foreach (string file in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var extension = Path.GetExtension(file.AsSpan());
@@ -243,7 +244,8 @@ public sealed class WebMinifierWriteRunner(
 
         if (!options.Recursive) return;
         List<string> directories = await directoryUtil.GetAllDirectories(folder, cancellationToken).NoSync();
-        foreach (string child in directories.OrderBy(static path => path, _pathComparer))
+        directories.Sort(_pathComparer);
+        foreach (string child in directories)
             await Scan(child, projectDir, options, visited, inputs, cancellationToken).NoSync();
     }
 
