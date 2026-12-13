@@ -21,9 +21,9 @@
         <PackageReference Include="Soenneker.Css.Minify" Version="11.0.259" />
         <PackageReference Include="Soenneker.JavaScript.Minifier" Version="11.0.129" />
         <PackageReference Include="Soenneker.Extensions.Task" Version="11.0.149" />
-        <PackageReference Include="Soenneker.Extensions.ValueTask" Version="11.0.140" />
-        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2848" />
-        <PackageReference Include="Soenneker.Utils.Runtime" Version="11.0.1204" />
+        <PackageReference Include="Soenneker.Extensions.ValueTask" Version="11.0.141" />
+        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2850" />
+        <PackageReference Include="Soenneker.Utils.Runtime" Version="11.0.1210" />
         <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1010" />
     </ItemGroup>
 </Project>
