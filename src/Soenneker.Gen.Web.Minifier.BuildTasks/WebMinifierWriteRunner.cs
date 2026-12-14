@@ -112,13 +112,11 @@ public sealed class WebMinifierWriteRunner(
 
             // The build ID covers our code; the dependency manifest covers package/tool updates.
             string depsPath = Path.ChangeExtension(typeof(WebMinifierWriteRunner).Assembly.Location, ".deps.json");
-            string toolHash = Hash(typeof(WebMinifierWriteRunner).Module.ModuleVersionId + "\n" +
-                                   cssMinifier.GetType().Module.ModuleVersionId + "\n" +
-                                   javaScriptMinifier.GetType().Module.ModuleVersionId + "\n" +
-                                   (await fileUtil.Exists(depsPath, cancellationToken).NoSync()
-                                       ? await fileUtil.Read(depsPath, log: false, cancellationToken: cancellationToken).NoSync()
-                                       : ""));
-            var updatedCache = new Dictionary<string, string>(_pathComparer);
+            string identity = $"{typeof(WebMinifierWriteRunner).Module.ModuleVersionId}\n{cssMinifier.GetType().Module.ModuleVersionId}\n{javaScriptMinifier.GetType().Module.ModuleVersionId}\n";
+            string toolHash = await fileUtil.Exists(depsPath, cancellationToken).NoSync()
+                ? await HashFile(depsPath, cancellationToken, identity).NoSync()
+                : Hash(identity);
+            var updatedCache = new Dictionary<string, string>(cache.Count, _pathComparer);
             int skipped = 0;
             var outputs = new List<string>();
             var visited = new HashSet<string>(_pathComparer);
@@ -135,29 +133,27 @@ public sealed class WebMinifierWriteRunner(
                     if (outputExists &&
                         (File.GetAttributes(output) & FileAttributes.ReparsePoint) != 0)
                         throw new IOException($"Refusing to overwrite a linked output: {output}");
-                    string source = await fileUtil.Read(input, log: false, cancellationToken: cancellationToken)
-                                                  .NoSync();
-                    string? existing = outputExists
-                        ? await fileUtil.Read(output, log: false, cancellationToken: cancellationToken).NoSync()
-                        : null;
-                    string sourceHash = Hash(source);
-                    if (existing is not null && cache.TryGetValue(input, out string? cached) && cached?.Length == 3 * HashLength &&
+                    if (outputExists && cache.TryGetValue(input, out string? cached) && cached?.Length == 3 * HashLength &&
                         cached.StartsWith(toolHash, StringComparison.Ordinal) &&
-                        cached.AsSpan(HashLength, HashLength).SequenceEqual(sourceHash) &&
-                        cached.AsSpan(2 * HashLength).SequenceEqual(Hash(existing)))
+                        (await HashFile(input, cancellationToken).NoSync()).AsSpan().SequenceEqual(cached.AsSpan(HashLength, HashLength)) &&
+                        (await HashFile(output, cancellationToken).NoSync()).AsSpan().SequenceEqual(cached.AsSpan(2 * HashLength)))
                     {
                         updatedCache[input] = cached;
                         outputs.Add(Path.GetRelativePath(projectDir, output));
                         skipped++;
                         continue;
                     }
+                    string source = await fileUtil.Read(input, log: false, cancellationToken: cancellationToken).NoSync();
+                    string? existing = outputExists
+                        ? await fileUtil.Read(output, log: false, cancellationToken: cancellationToken).NoSync()
+                        : null;
                     string minified = extension == ".css"
                         ? await cssMinifier.Minify(source, cancellationToken).NoSync()
                         : await javaScriptMinifier.Minify(source, cancellationToken).NoSync();
                     if (existing != minified)
                         await fileUtil.WriteAtomically(output, minified, log: false, cancellationToken: cancellationToken)
                                       .NoSync();
-                    updatedCache[input] = toolHash + sourceHash + Hash(minified);
+                    updatedCache[input] = toolHash + Hash(source) + Hash(minified);
                     outputs.Add(Path.GetRelativePath(projectDir, output));
                 }
             }
@@ -201,21 +197,76 @@ public sealed class WebMinifierWriteRunner(
         }
     }
 
-    private static string Hash(string value)
+    private const int ChunkSize = 8192;
+
+    private async ValueTask<string> HashFile(string path, CancellationToken cancellationToken, string? prefix = null)
     {
-        int size = Encoding.UTF8.GetByteCount(value);
-        byte[]? rented = null;
-        Span<byte> utf8 = size <= 512 ? stackalloc byte[size] : (rented = ArrayPool<byte>.Shared.Rent(size)).AsSpan(0, size);
+        // Preserve the decoded text fingerprint for BOMs and surrogate pairs across read boundaries.
+        await using FileStream stream = fileUtil.OpenRead(path, log: false);
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Encoder encoder = Encoding.UTF8.GetEncoder();
+        char[] chars = ArrayPool<char>.Shared.Rent(ChunkSize);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetMaxByteCount(ChunkSize));
         try
         {
-            Encoding.UTF8.GetBytes(value, utf8);
-            Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
-            SHA256.HashData(utf8, digest);
-            return Convert.ToHexString(digest);
+            if (prefix is not null)
+                hash.AppendData(buffer, 0, Encoding.UTF8.GetBytes(prefix, buffer));
+
+            int count;
+            do
+            {
+                count = await reader.ReadAsync(chars.AsMemory(0, ChunkSize), cancellationToken).NoSync();
+                int written = encoder.GetBytes(chars.AsSpan(0, count), buffer, flush: count == 0);
+                hash.AppendData(buffer, 0, written);
+            } while (count != 0);
+
+            return FinishHash(hash);
         }
         finally
         {
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+            ArrayPool<char>.Shared.Return(chars);
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static string FinishHash(IncrementalHash hash)
+    {
+        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+        hash.GetHashAndReset(digest);
+        return Convert.ToHexString(digest);
+    }
+
+    private static string Hash(string value)
+    {
+        if (value.Length <= 160)
+        {
+            Span<byte> utf8 = stackalloc byte[512];
+            int written = Encoding.UTF8.GetBytes(value, utf8);
+            Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+            SHA256.HashData(utf8[..written], digest);
+            return Convert.ToHexString(digest);
+        }
+
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetMaxByteCount(Math.Min(value.Length, ChunkSize)));
+        try
+        {
+            ReadOnlySpan<char> remaining = value;
+            while (!remaining.IsEmpty)
+            {
+                int count = Math.Min(remaining.Length, ChunkSize);
+                if (count < remaining.Length && char.IsHighSurrogate(remaining[count - 1]))
+                    count--;
+                hash.AppendData(buffer, 0, Encoding.UTF8.GetBytes(remaining[..count], buffer));
+                remaining = remaining[count..];
+            }
+
+            return FinishHash(hash);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
@@ -251,14 +302,19 @@ public sealed class WebMinifierWriteRunner(
 
     private static bool IsExcluded(string folder, string projectDir, WebMinifierOptions options)
     {
+        string? relative = null;
+        StringComparison comparison = RuntimeUtil.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         foreach (string excluded in options.ExcludeFolders)
         {
             if (!Path.IsPathRooted(excluded) && !excluded.Contains('/') && !excluded.Contains('\\'))
             {
-                if (Path.GetRelativePath(projectDir, folder)
-                        .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                        .Any(part => _pathComparer.Equals(part, excluded)))
-                    return true;
+                relative ??= Path.GetRelativePath(projectDir, folder);
+                ReadOnlySpan<char> path = relative;
+                foreach (Range range in path.SplitAny(RuntimeUtil.IsWindows() ? "/\\" : "/"))
+                {
+                    if (path[range].Equals(excluded, comparison))
+                        return true;
+                }
             }
             else
             {

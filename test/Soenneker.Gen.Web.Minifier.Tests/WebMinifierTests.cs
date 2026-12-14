@@ -66,6 +66,14 @@ public sealed class WebMinifierTests
             entries[source] = new string('0', 64) + entries[source][64..];
             File.WriteAllText(cachePath, Soenneker.Utils.Json.JsonUtil.Serialize(entries));
             await Run(7);
+
+            // Same decoded text across encoding changes, with a surrogate pair spanning hash chunks.
+            string large = new string('a', 8191) + "\U0001F600" + new string('b', 16384);
+            File.WriteAllText(source, large, System.Text.Encoding.Unicode);
+            await Run(8);
+            await Run(8);
+            File.WriteAllText(source, large, System.Text.Encoding.UTF8);
+            await Run(8);
             File.Delete(source);
             await using ServiceProvider provider = services.BuildServiceProvider();
             var runner = provider.GetRequiredService<IWebMinifierWriteRunner>();
