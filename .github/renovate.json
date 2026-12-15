@@ -6,15 +6,10 @@
   "semanticCommits": "disabled",
   "packageRules": [
     {
-      "description": "Keep the compiler API pinned to the supported SDK",
-      "matchManagers": [
-        "nuget"
-      ],
+      "description": "Do not update exact NuGet pins like [1.2.3]",
+      "matchManagers": [ "nuget" ],
       "matchCurrentValue": "/^\\[[^,]+\\]$/",
-      "enabled": false,
-      "matchPackageNames": [
-        "Microsoft.CodeAnalysis.CSharp"
-      ]
+      "enabled": false
     }
   ]
 }
