@@ -113,12 +113,19 @@ public sealed class WebMinifierWriteRunner(
             // The build ID covers our code; the dependency manifest covers package/tool updates.
             string depsPath = Path.ChangeExtension(typeof(WebMinifierWriteRunner).Assembly.Location, ".deps.json");
             string identity = $"{typeof(WebMinifierWriteRunner).Module.ModuleVersionId}\n{cssMinifier.GetType().Module.ModuleVersionId}\n{javaScriptMinifier.GetType().Module.ModuleVersionId}\n";
-            string toolHash = await fileUtil.Exists(depsPath, cancellationToken).NoSync()
-                ? await HashFile(depsPath, cancellationToken, identity).NoSync()
-                : Hash(identity);
+            var digest = new byte[SHA256.HashSizeInBytes];
+            string toolHash;
+            if (await fileUtil.Exists(depsPath, cancellationToken).NoSync())
+            {
+                await HashFile(depsPath, digest, cancellationToken, identity).NoSync();
+                toolHash = Convert.ToHexString(digest);
+            }
+            else
+                toolHash = Hash(identity);
             var updatedCache = new Dictionary<string, string>(cache.Count, _pathComparer);
             int skipped = 0;
-            var outputs = new List<string>();
+            var outputs = manifestPath is null ? null : new List<string>(cache.Count);
+            int processed = 0;
             var visited = new HashSet<string>(_pathComparer);
             var inputs = new List<string>();
             foreach (string folder in options.Folders)
@@ -127,19 +134,20 @@ public sealed class WebMinifierWriteRunner(
                 await Scan(Path.GetFullPath(folder, projectDir), projectDir, options, visited, inputs, cancellationToken).NoSync();
                 foreach (string input in inputs)
                 {
-                    string extension = Path.GetExtension(input).ToLowerInvariant();
-                    string output = Path.ChangeExtension(input, ".min" + extension);
+                    bool css = Path.GetExtension(input.AsSpan()).Equals(".css", StringComparison.OrdinalIgnoreCase);
+                    string output = Path.ChangeExtension(input, css ? ".min.css" : ".min.js");
+                    processed++;
                     bool outputExists = await fileUtil.Exists(output, cancellationToken).NoSync();
                     if (outputExists &&
                         (File.GetAttributes(output) & FileAttributes.ReparsePoint) != 0)
                         throw new IOException($"Refusing to overwrite a linked output: {output}");
                     if (outputExists && cache.TryGetValue(input, out string? cached) && cached?.Length == 3 * HashLength &&
                         cached.StartsWith(toolHash, StringComparison.Ordinal) &&
-                        (await HashFile(input, cancellationToken).NoSync()).AsSpan().SequenceEqual(cached.AsSpan(HashLength, HashLength)) &&
-                        (await HashFile(output, cancellationToken).NoSync()).AsSpan().SequenceEqual(cached.AsSpan(2 * HashLength)))
+                        await MatchesFile(input, digest, cached, HashLength, cancellationToken).NoSync() &&
+                        await MatchesFile(output, digest, cached, 2 * HashLength, cancellationToken).NoSync())
                     {
                         updatedCache[input] = cached;
-                        outputs.Add(Path.GetRelativePath(projectDir, output));
+                        outputs?.Add(Path.GetRelativePath(projectDir, output));
                         skipped++;
                         continue;
                     }
@@ -147,20 +155,20 @@ public sealed class WebMinifierWriteRunner(
                     string? existing = outputExists
                         ? await fileUtil.Read(output, log: false, cancellationToken: cancellationToken).NoSync()
                         : null;
-                    string minified = extension == ".css"
+                    string minified = css
                         ? await cssMinifier.Minify(source, cancellationToken).NoSync()
                         : await javaScriptMinifier.Minify(source, cancellationToken).NoSync();
                     if (existing != minified)
                         await fileUtil.WriteAtomically(output, minified, log: false, cancellationToken: cancellationToken)
                                       .NoSync();
                     updatedCache[input] = toolHash + Hash(source) + Hash(minified);
-                    outputs.Add(Path.GetRelativePath(projectDir, output));
+                    outputs?.Add(Path.GetRelativePath(projectDir, output));
                 }
             }
 
-            if (arguments.TryGetValue("--outputs", out string? outputsPath))
+            if (outputs is not null)
             {
-                outputsPath = Path.GetFullPath(outputsPath, projectDir);
+                string outputsPath = Path.GetFullPath(manifestPath!, projectDir);
                 string outputManifest = string.Join(Environment.NewLine, outputs) + (outputs.Count > 0 ? Environment.NewLine : string.Empty);
                 string? previousManifest = null;
                 if (await fileUtil.Exists(outputsPath, cancellationToken).NoSync())
@@ -179,7 +187,7 @@ public sealed class WebMinifierWriteRunner(
                 }
             }
 
-            if (!cacheLoaded || skipped != outputs.Count || updatedCache.Count != cache.Count)
+            if (!cacheLoaded || skipped != processed || updatedCache.Count != cache.Count)
             {
                 await directoryUtil.Create(Path.GetDirectoryName(cachePath)!, log: false,
                     cancellationToken: cancellationToken).NoSync();
@@ -187,7 +195,7 @@ public sealed class WebMinifierWriteRunner(
                 await fileUtil.WriteAtomically(cachePath, cacheJson, log: false, cancellationToken: cancellationToken).NoSync();
             }
 
-            Console.WriteLine($"WebMinifier: minified {outputs.Count - skipped} asset(s), skipped {skipped} unchanged asset(s).");
+            Console.WriteLine($"WebMinifier: minified {processed - skipped} asset(s), skipped {skipped} unchanged asset(s).");
             return 0;
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
@@ -199,7 +207,14 @@ public sealed class WebMinifierWriteRunner(
 
     private const int ChunkSize = 8192;
 
-    private async ValueTask<string> HashFile(string path, CancellationToken cancellationToken, string? prefix = null)
+    private async ValueTask<bool> MatchesFile(string path, byte[] digest, string cached, int offset, CancellationToken cancellationToken)
+    {
+        await HashFile(path, digest, cancellationToken).NoSync();
+        Span<char> hex = stackalloc char[HashLength];
+        return Convert.TryToHexString(digest, hex, out _) && hex.SequenceEqual(cached.AsSpan(offset, HashLength));
+    }
+
+    private async ValueTask HashFile(string path, byte[] digest, CancellationToken cancellationToken, string? prefix = null)
     {
         // Preserve the decoded text fingerprint for BOMs and surrogate pairs across read boundaries.
         await using FileStream stream = fileUtil.OpenRead(path, log: false);
@@ -221,7 +236,7 @@ public sealed class WebMinifierWriteRunner(
                 hash.AppendData(buffer, 0, written);
             } while (count != 0);
 
-            return FinishHash(hash);
+            hash.GetHashAndReset(digest);
         }
         finally
         {
