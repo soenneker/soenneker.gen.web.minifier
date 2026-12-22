@@ -24,7 +24,7 @@
         <PackageReference Include="Soenneker.Extensions.ValueTask" Version="11.0.143" />
         <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2876" />
         <PackageReference Include="Soenneker.Utils.Runtime" Version="11.0.1229" />
-        <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1023" />
+        <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1025" />
     </ItemGroup>
 </Project>
 
