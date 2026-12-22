@@ -161,7 +161,7 @@ public sealed class WebMinifierWriteRunner(
                     if (existing != minified)
                         await fileUtil.WriteAtomically(output, minified, log: false, cancellationToken: cancellationToken)
                                       .NoSync();
-                    updatedCache[input] = toolHash + Hash(source) + Hash(minified);
+                    updatedCache[input] = BuildFingerprint(toolHash, source, minified);
                     outputs?.Add(Path.GetRelativePath(projectDir, output));
                 }
             }
@@ -245,22 +245,26 @@ public sealed class WebMinifierWriteRunner(
         }
     }
 
-    private static string FinishHash(IncrementalHash hash)
+    private static string BuildFingerprint(string toolHash, string source, string minified) =>
+        string.Create(3 * HashLength, (toolHash, source, minified), static (destination, state) =>
+        {
+            state.toolHash.AsSpan().CopyTo(destination);
+            WriteHash(state.source, destination.Slice(HashLength, HashLength));
+            WriteHash(state.minified, destination[(2 * HashLength)..]);
+        });
+
+    private static string Hash(string value) => string.Create(HashLength, value, static (destination, text) => WriteHash(text, destination));
+
+    private static void WriteHash(string value, Span<char> destination)
     {
         Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
-        hash.GetHashAndReset(digest);
-        return Convert.ToHexString(digest);
-    }
-
-    private static string Hash(string value)
-    {
         if (value.Length <= 160)
         {
             Span<byte> utf8 = stackalloc byte[512];
             int written = Encoding.UTF8.GetBytes(value, utf8);
-            Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
             SHA256.HashData(utf8[..written], digest);
-            return Convert.ToHexString(digest);
+            Convert.TryToHexString(digest, destination, out _);
+            return;
         }
 
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -277,7 +281,8 @@ public sealed class WebMinifierWriteRunner(
                 remaining = remaining[count..];
             }
 
-            return FinishHash(hash);
+            hash.GetHashAndReset(digest);
+            Convert.TryToHexString(digest, destination, out _);
         }
         finally
         {
