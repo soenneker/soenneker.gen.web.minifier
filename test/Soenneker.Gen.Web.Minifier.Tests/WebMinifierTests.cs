@@ -1,3 +1,8 @@
+using Soenneker.Utils.Path;
+using Soenneker.Utils.Directory.Abstract;
+using Soenneker.Utils.MemoryStream;
+using Microsoft.Extensions.Logging.Abstractions;
+using Soenneker.Utils.File.Abstract;
 using System;
 using System.IO;
 using System.Threading;
@@ -12,6 +17,10 @@ namespace Soenneker.Gen.Web.Minifier.Tests;
 
 public sealed class WebMinifierTests
 {
+    private static readonly IDirectoryUtil _directories = new Soenneker.Utils.Directory.DirectoryUtil(new PathUtil(), NullLogger<Soenneker.Utils.Directory.DirectoryUtil>.Instance);
+
+    private static readonly IFileUtil _files = new Soenneker.Utils.File.FileUtil(NullLogger<Soenneker.Utils.File.FileUtil>.Instance, new MemoryStreamUtil());
+
     [Test]
     public async Task Cache_skips_minification_and_invalidates_changed_assets()
     {
@@ -54,7 +63,7 @@ public sealed class WebMinifierTests
             await Run(2);
             Write(root, "wwwroot/site.min.js", "modified output");
             await Run(3);
-            File.Delete(Path.Combine(root, "wwwroot/site.min.js"));
+            await _files.Delete(Path.Combine(root, "wwwroot/site.min.js"));
             await Run(4);
             Write(root, "obj/outputs.cache", "{}");
             await Run(5);
@@ -74,14 +83,14 @@ public sealed class WebMinifierTests
             await Run(8);
             File.WriteAllText(source, large, System.Text.Encoding.UTF8);
             await Run(8);
-            File.Delete(source);
+            await _files.Delete(source);
             await using ServiceProvider provider = services.BuildServiceProvider();
             var runner = provider.GetRequiredService<IWebMinifierWriteRunner>();
             Check(await runner.Run(args, CancellationToken.None).NoSync() == 0, "Empty scan failed.");
             Check(Soenneker.Utils.Json.JsonUtil.Deserialize<System.Collections.Generic.Dictionary<string, string>>(File.ReadAllText(cachePath))?.Count == 0,
                 "Removed source remained in cache.");
         }
-        finally { Directory.Delete(root, true); }
+        finally { await _directories.Delete(root); }
     }
 
     [Test]
@@ -93,7 +102,7 @@ public sealed class WebMinifierTests
         await using ServiceProvider provider = services.BuildServiceProvider();
         var runner = provider.GetRequiredService<IWebMinifierWriteRunner>();
         string root = Path.Combine(Path.GetTempPath(), "web minifier " + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
+        await _directories.Create(root);
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         CancellationToken ct = timeout.Token;
         try
@@ -112,7 +121,7 @@ public sealed class WebMinifierTests
             Check(File.ReadAllText(Path.Combine(root, "assets/site.min.js")).Contains("export"), "ES module was not preserved.");
             Check(!File.ReadAllText(Path.Combine(root, "assets/site.min.css")).Contains("remove"), "CSS was not minified.");
             Check(File.ReadAllLines(Path.Combine(root, "outputs")).Length == 3, "Overlapping folders were not deduplicated.");
-            Check(!File.Exists(Path.Combine(root, "assets/existing.min.min.js")), "Minified input was processed.");
+            Check(!await _files.Exists(Path.Combine(root, "assets/existing.min.min.js")), "Minified input was processed.");
             DateTime modified = File.GetLastWriteTimeUtc(Path.Combine(root, "assets/site.min.js"));
             Check(await runner.Run(args, ct).NoSync() == 0, "Second run failed.");
             Check(File.GetLastWriteTimeUtc(Path.Combine(root, "assets/site.min.js")) == modified, "Unchanged output was rewritten.");
@@ -122,13 +131,13 @@ public sealed class WebMinifierTests
             Write(root, "switches/nested/child.js", "console.log( 5 );");
             Write(root, "options", "folder=switches\ncssEnabled=false\nrecursive=false");
             Check(await runner.Run(args, ct).NoSync() == 0, "JS-only run failed.");
-            Check(File.Exists(Path.Combine(root, "switches/top.min.js")), "JS output missing.");
-            Check(!File.Exists(Path.Combine(root, "switches/top.min.css")), "Disabled CSS was processed.");
-            Check(!File.Exists(Path.Combine(root, "switches/nested/child.min.js")), "Recursion switch ignored.");
+            Check(await _files.Exists(Path.Combine(root, "switches/top.min.js")), "JS output missing.");
+            Check(!await _files.Exists(Path.Combine(root, "switches/top.min.css")), "Disabled CSS was processed.");
+            Check(!await _files.Exists(Path.Combine(root, "switches/nested/child.min.js")), "Recursion switch ignored.");
             Write(root, "switches/top.js", "const = ;");
             Write(root, "options", "folder=switches\njsEnabled=false");
             Check(await runner.Run(args, ct).NoSync() == 0, "CSS-only run processed invalid JS.");
-            Check(File.Exists(Path.Combine(root, "switches/top.min.css")), "CSS output missing.");
+            Check(await _files.Exists(Path.Combine(root, "switches/top.min.css")), "CSS output missing.");
 
             string previous = File.ReadAllText(Path.Combine(root, "switches/top.min.js"));
             Write(root, "options", "folder=switches\ncssEnabled=false");
@@ -146,7 +155,7 @@ public sealed class WebMinifierTests
             }
             catch (OperationCanceledException) { }
         }
-        finally { Directory.Delete(root, true); }
+        finally { await _directories.Delete(root); }
     }
 
     private static void Write(string root, string path, string text)
