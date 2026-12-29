@@ -22,7 +22,7 @@
         <PackageReference Include="Soenneker.JavaScript.Minifier" Version="11.0.168" />
         <PackageReference Include="Soenneker.Extensions.Task" Version="11.0.152" />
         <PackageReference Include="Soenneker.Extensions.ValueTask" Version="11.0.144" />
-        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2881" />
+        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2882" />
         <PackageReference Include="Soenneker.Utils.Runtime" Version="11.0.1235" />
         <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1027" />
     </ItemGroup>
